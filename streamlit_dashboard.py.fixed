@@ -1,0 +1,36 @@
+            with col2:
+                st.write(f"📁 {session.get('directory', 'N/A')}")
+                st.caption(f"📅 {session.get('created_at', 'N/A')}")
+            with col3:
+                status = session.get("ingestion_status", "pending")
+                color = (
+                    "#00FF00"  # green
+                    if status == "ingested"
+                    else "#FFA500"  # orange
+                    if status == "processing"
+                    else "#FF0000"  # red
+                )
+                st.caption(f"Ingestion: {status}")
+                st.color_picker(
+                    f"Ingestion Color",
+                    value=color,
+                    key=f"ing_{session.get('session_id')}",
+                    disabled=True
+                )
+            with col4:
+                status = session.get("debate_status", "pending")
+                color = (
+                    "#00FF00"  # green
+                    if status == "completed"
+                    else "#FFA500"  # orange
+                    if status == "processing"
+                    else "#FF0000"  # red
+                )
+                st.caption(f"Debate: {status}")
+                st.color_picker(
+                    f"Debate Color",
+                    value=color,
+                    key=f"deb_{session.get('session_id')}",
+                    disabled=True
+                )
+            st.divider()
