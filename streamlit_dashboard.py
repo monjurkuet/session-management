@@ -3,6 +3,8 @@ import asyncio
 import websockets
 import json
 import requests
+import threading
+import queue
 from typing import Dict, List, Any, Optional
 import os
 import sys
@@ -48,7 +50,7 @@ def fetch_sessions() -> List[Dict]:
             f"http://localhost:{config.api_port}/api/sessions?limit=100"
         )
         if response.status_code == 200:
-            return response.json()
+            return response.json()  # API returns a list directly
         else:
             st.error(f"Failed to fetch sessions: {response.status_code}")
             return []
@@ -57,14 +59,45 @@ def fetch_sessions() -> List[Dict]:
         return []
 
 
-def trigger_ingestion():
-    """Trigger manual ingestion"""
+def fetch_session_content(session_id: str) -> Optional[str]:
+    """Fetch content for a specific session"""
+    try:
+        response = requests.get(
+            f"http://localhost:{config.api_port}/api/sessions/{session_id}/content"
+        )
+        if response.status_code == 200:
+            return response.text
+        else:
+            return None
+    except Exception:
+        return None
+
+
+def get_debate_result(session_id: str) -> Optional[Dict]:
+    """Get debate result for a session"""
+    try:
+        response = requests.get(
+            f"http://localhost:{config.api_port}/api/debates/{session_id}"
+        )
+        if response.status_code == 200:
+            return response.json()
+        else:
+            return None
+    except Exception as e:
+        st.error(f"Error fetching debate result: {str(e)}")
+        return None
+
+
+def trigger_new_ingestion():
+    """Trigger new session ingestion"""
     try:
         response = requests.post(
             f"http://localhost:{config.api_port}/api/ingestion/trigger"
         )
         if response.status_code == 200:
             st.success("Ingestion triggered successfully!")
+            # Refresh session data
+            st.session_state.session_data = fetch_sessions()
         else:
             st.error(f"Failed to trigger ingestion: {response.status_code}")
     except Exception as e:
@@ -85,47 +118,59 @@ def trigger_debate_processing(session_ids: List[str]):
         st.error(f"Error triggering debate processing: {str(e)}")
 
 
-def get_session_content(session_id: str) -> Optional[str]:
-    """Get session content"""
-    try:
-        response = requests.get(
-            f"http://localhost:{config.api_port}/api/sessions/{session_id}/content"
-        )
-        if response.status_code == 200:
-            return response.json().get("content", "")
-        else:
-            st.error(f"Failed to fetch session content: {response.status_code}")
-            return None
-    except Exception as e:
-        st.error(f"Error fetching session content: {str(e)}")
-        return None
+class WebSocketClient:
+    """Thread-based WebSocket client for real-time updates"""
 
+    def __init__(self, api_port: int, message_queue: queue.Queue):
+        self.api_port = api_port
+        self.message_queue = message_queue
+        self.uri = f"ws://localhost:{api_port}/ws/updates"
+        self.stop_event = threading.Event()
+        self.thread = None
 
-def get_debate_result(session_id: str) -> Optional[Dict]:
-    """Get debate result for a session"""
-    try:
-        response = requests.get(
-            f"http://localhost:{config.api_port}/api/debates/{session_id}"
-        )
-        if response.status_code == 200:
-            return response.json()
-        elif response.status_code == 404:
-            # Session doesn't have debate results yet
-            return None
-        else:
-            st.error(f"Failed to fetch debate result: HTTP {response.status_code}")
-            return None
-    except requests.exceptions.ConnectionError:
-        st.error(
-            "Unable to connect to the API server. Please make sure the backend is running."
-        )
-        return None
-    except requests.exceptions.Timeout:
-        st.error("Request timed out while fetching debate results.")
-        return None
-    except Exception as e:
-        st.error(f"Error fetching debate result: {str(e)}")
-        return None
+    def start(self):
+        """Start the WebSocket client in a separate thread"""
+        if self.thread and self.thread.is_alive():
+            return
+
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        """Stop the WebSocket client"""
+        self.stop_event.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2)
+
+    def _run(self):
+        """Main thread function - runs the asyncio event loop"""
+        asyncio.run(self._websocket_loop())
+
+    async def _websocket_loop(self):
+        """Async WebSocket connection loop"""
+        try:
+            async with websockets.connect(self.uri) as websocket:
+                self.message_queue.put(
+                    {
+                        "type": "connection",
+                        "status": "connected",
+                        "message": f"Connected to {self.uri}",
+                    }
+                )
+
+                while not self.stop_event.is_set():
+                    try:
+                        message = await asyncio.wait_for(websocket.recv(), timeout=1.0)
+                        data = json.loads(message)
+                        self.message_queue.put(data)
+                    except asyncio.TimeoutError:
+                        continue
+                    except websockets.exceptions.ConnectionClosed:
+                        break
+        except Exception as e:
+            self.message_queue.put(
+                {"type": "error", "message": f"WebSocket error: {str(e)}"}
+            )
 
 
 def display_sidebar():
@@ -146,9 +191,9 @@ def display_sidebar():
         # Manual triggers
         st.subheader("Manual Triggers")
         if st.button("🔄 Trigger New Ingestion", use_container_width=True):
-            trigger_ingestion()
+            trigger_new_ingestion()
 
-        # Session selection and batch processing
+        # Batch processing
         st.subheader("Batch Processing")
         if st.button(
             "⚡ Process Selected Sessions",
@@ -157,15 +202,16 @@ def display_sidebar():
         ):
             if st.session_state.selected_sessions:
                 trigger_debate_processing(st.session_state.selected_sessions)
+            else:
+                st.warning("Please select at least one session to process.")
 
         st.write(f"Selected: {len(st.session_state.selected_sessions)} sessions")
 
-        # Real-time updates
+        # Live status
         st.subheader("Live Status")
         with st.expander("Ingestion Status"):
             status = st.session_state.ingestion_status or {}
             st.json(status)
-
         with st.expander("Debate Status"):
             status = st.session_state.debate_status or {}
             st.json(status)
@@ -183,13 +229,11 @@ def display_dashboard():
     """Display the main dashboard view"""
     st.title("📋 Session Management Dashboard")
 
-    # Fetch session data
+    # Fetch session data if not present
     if not st.session_state.session_data:
         st.session_state.session_data = fetch_sessions()
 
-    # Summary cards
-    col1, col2, col3, col4 = st.columns(4)
-
+    # Calculate stats
     total_sessions = len(st.session_state.session_data)
     processed_sessions = len(
         [
@@ -199,7 +243,12 @@ def display_dashboard():
         ]
     )
     unprocessed_sessions = total_sessions - processed_sessions
+    completion_rate = (
+        (processed_sessions / total_sessions * 100) if total_sessions > 0 else 0
+    )
 
+    # Display stats
+    col1, col2, col3, col4 = st.columns(4)
     with col1:
         st.metric("Total Sessions", total_sessions)
     with col2:
@@ -207,14 +256,9 @@ def display_dashboard():
     with col3:
         st.metric("Unprocessed", unprocessed_sessions)
     with col4:
-        st.metric(
-            "Completion Rate",
-            f"{(processed_sessions / total_sessions * 100):.1f}%"
-            if total_sessions > 0
-            else "0%",
-        )
+        st.metric("Completion Rate", f"{completion_rate:.1f}%")
 
-    # Recent activity
+    # Recent sessions
     st.subheader("Recent Sessions")
     if st.session_state.session_data:
         # Show latest 10 sessions
@@ -230,153 +274,145 @@ def display_dashboard():
                     st.caption(f"📅 {session.get('created_at', 'N/A')}")
                 with col3:
                     status = session.get("ingestion_status", "pending")
+                    color = (
+                        "#00FF00"  # green
+                        if status == "ingested"
+                        else "#FFA500"  # orange
+                        if status == "processing"
+                        else "#FF0000"  # red
+                    )
                     st.caption(f"Ingestion: {status}")
+                    st.color_picker(
+                        f"Ingestion Color",
+                        value=color,
+                        key=f"ing_{session.get('session_id')}",
+                        disabled=True,
+                    )
                 with col4:
                     status = session.get("debate_status", "pending")
+                    color = (
+                        "#00FF00"  # green
+                        if status == "completed"
+                        else "#FFA500"  # orange
+                        if status == "processing"
+                        else "#FF0000"  # red
+                    )
                     st.caption(f"Debate: {status}")
+                    st.color_picker(
+                        f"Debate Color",
+                        value=color,
+                        key=f"deb_{session.get('session_id')}",
+                        disabled=True,
+                    )
                 st.divider()
     else:
         st.info("No sessions found. Trigger new ingestion to get started.")
 
 
 def display_sessions():
-    """Display sessions with selection and filtering"""
-    st.title("📋 Session Browser")
+    """Display all sessions with selection and filtering"""
+    st.title("📋 All Sessions")
 
-    # Fetch session data
+    # Fetch session data if not present
     if not st.session_state.session_data:
         st.session_state.session_data = fetch_sessions()
 
-    # Filters
-    col1, col2, col3 = st.columns(3)
+    # Controls
+    col1, col2, col3 = st.columns([2, 1, 1])
     with col1:
         search_term = st.text_input("Search sessions", "")
     with col2:
         status_filter = st.selectbox(
-            "Filter by status", ["All", "pending", "ingested", "processed"]
+            "Filter by status",
+            ["All", "ingested", "pending", "processing", "completed"],
         )
     with col3:
-        date_filter = st.date_input("Filter by date", value=None)
+        sort_by = st.selectbox("Sort by", ["created_at", "title"])
 
-    # Apply filters
+    # Filter and sort sessions
     filtered_sessions = st.session_state.session_data
+
     if search_term:
         filtered_sessions = [
             s
             for s in filtered_sessions
-            if search_term.lower() in (s.get("title", "").lower() or "")
-            or search_term.lower() in (s.get("session_id", "").lower() or "")
+            if search_term.lower() in s.get("title", "").lower()
+            or search_term in s.get("session_id", "")
         ]
 
     if status_filter != "All":
         filtered_sessions = [
-            s for s in filtered_sessions if s.get("debate_status") == status_filter
+            s
+            for s in filtered_sessions
+            if s.get("ingestion_status") == status_filter
+            or s.get("debate_status") == status_filter
         ]
 
+    filtered_sessions.sort(key=lambda x: x.get(sort_by, ""), reverse=True)
+
+    # Selection controls
+    select_all = st.checkbox("Select All Displayed Sessions")
+    if select_all:
+        st.session_state.selected_sessions = [
+            s["session_id"] for s in filtered_sessions
+        ]
+    elif len(filtered_sessions) == 0:
+        st.session_state.selected_sessions = []
+
     # Display sessions
-    st.subheader(f"Sessions ({len(filtered_sessions)})")
+    for session in filtered_sessions:
+        session_id = session["session_id"]
+        is_selected = session_id in st.session_state.selected_sessions
 
-    for i, session in enumerate(filtered_sessions):
-        # Create a container for each session
-        with st.container():
-            # Use columns for layout
-            col1, col2, col3, col4 = st.columns([3, 2, 1, 1])
-
-            with col1:
-                # Session title and ID
-                st.write(f"**{session.get('title', 'No Title')}**")
-                st.caption(f"ID: {session.get('session_id', 'N/A')}")
-
-            with col2:
-                # Directory and creation date
-                st.write(f"📁 {session.get('directory', 'N/A')}")
-                st.caption(f"📅 {session.get('created_at', 'N/A')}")
-
-            with col3:
-                # Ingestion status
-                ingestion_status = session.get("ingestion_status", "pending")
-                status_emoji = (
-                    "🔴"
-                    if ingestion_status == "pending"
-                    else "🟡"
-                    if ingestion_status == "processing"
-                    else "🟢"
-                )
-                st.write(f"{status_emoji} Ingestion: {ingestion_status}")
-
-            with col4:
-                # Debate status
-                debate_status = session.get("debate_status", "pending")
-                status_emoji = (
-                    "🔴"
-                    if debate_status == "pending"
-                    else "🟡"
-                    if debate_status == "processing"
-                    else "🟢"
-                )
-                st.write(f"{status_emoji} Debate: {debate_status}")
-
-            # Selection checkbox and action buttons
-            col_check, col_preview, col_detail = st.columns([1, 1, 1])
-
-            with col_check:
-                # Selection checkbox
-                checkbox_key = f"select_{session.get('session_id')}"
-                if st.checkbox(
-                    "Select for processing",
-                    key=checkbox_key,
-                    value=session.get("session_id")
-                    in st.session_state.selected_sessions,
-                ):
-                    if (
-                        session.get("session_id")
-                        not in st.session_state.selected_sessions
-                    ):
-                        st.session_state.selected_sessions.append(
-                            session.get("session_id")
-                        )
-                else:
-                    if session.get("session_id") in st.session_state.selected_sessions:
-                        st.session_state.selected_sessions.remove(
-                            session.get("session_id")
-                        )
-
-            with col_preview:
-                # Preview content button
-                session_id_value = session.get("session_id")
-                if session_id_value and st.button(
-                    f"Preview Content", key=f"preview_{i}"
-                ):
-                    content = get_session_content(session_id_value)
-                    if content:
-                        with st.expander("Session Content Preview"):
-                            st.code(
-                                content[:1000] + "..."
-                                if len(content) > 1000
-                                else content,
-                                language="text",
-                            )
-
-            with col_detail:
-                # View details button
-                if st.button(f"View Details", key=f"detail_{i}"):
-                    st.session_state.current_view = "session_detail"
-                    st.session_state.current_session_id = session.get("session_id")
-                    st.rerun()
-
-            st.divider()
+        col1, col2, col3, col4, col5 = st.columns([1, 3, 1, 1, 1])
+        with col1:
+            if st.checkbox(
+                f"Select {session_id}", value=is_selected, key=f"chk_{session_id}"
+            ):
+                if session_id not in st.session_state.selected_sessions:
+                    st.session_state.selected_sessions.append(session_id)
+            else:
+                if session_id in st.session_state.selected_sessions:
+                    st.session_state.selected_sessions.remove(session_id)
+        with col2:
+            st.write(f"**{session.get('title', 'No Title')}**")
+            st.caption(f"ID: {session_id}")
+            st.write(f"📁 {session.get('directory', 'N/A')}")
+        with col3:
+            status = session.get("ingestion_status", "pending")
+            color = (
+                "#00FF00"  # green
+                if status == "ingested"
+                else "#FFA500"  # orange
+                if status == "processing"
+                else "#FF0000"  # red
+            )
+            st.caption(f"Ingestion: {status}")
+        with col4:
+            status = session.get("debate_status", "pending")
+            color = (
+                "#00FF00"  # green
+                if status == "completed"
+                else "#FFA500"  # orange
+                if status == "processing"
+                else "#FF0000"  # red
+            )
+            st.caption(f"Debate: {status}")
+        with col5:
+            if st.button("View Details", key=f"view_{session_id}"):
+                st.session_state.current_view = "session_detail"
+                st.session_state.current_session_id = session_id
+                st.rerun()
 
 
 def display_session_detail():
-    """Display detailed view of a selected session"""
+    """Display detailed view for a specific session"""
     session_id = st.session_state.get("current_session_id")
     if not session_id:
         st.error("No session selected")
         return
 
-    st.title(f"Session Details: {session_id}")
-
-    # Get session data
+    # Fetch session data
     session_data = None
     for session in st.session_state.session_data:
         if session.get("session_id") == session_id:
@@ -387,10 +423,12 @@ def display_session_detail():
         st.error("Session not found")
         return
 
-    # Display session metadata
+    st.title(f"📋 Session: {session_data.get('title', 'No Title')}")
+
+    # Session info
     col1, col2 = st.columns(2)
     with col1:
-        st.write(f"**Title:** {session_data.get('title', 'N/A')}")
+        st.write(f"**Session ID:** {session_id}")
         st.write(f"**Directory:** {session_data.get('directory', 'N/A')}")
         st.write(f"**Project ID:** {session_data.get('project_id', 'N/A')}")
     with col2:
@@ -408,7 +446,7 @@ def display_session_detail():
 
     # Content preview
     st.subheader("Content Preview")
-    content = get_session_content(session_id)
+    content = fetch_session_content(session_id)
     if content:
         st.code(content, language="text")
     else:
@@ -511,55 +549,6 @@ def display_session_detail():
     else:
         st.info("No debate results available for this session")
 
-    # Action buttons
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("← Back to Sessions"):
-            st.session_state.current_view = "sessions"
-            st.rerun()
-    with col2:
-        if st.button("🔄 Process for Debate"):
-            trigger_debate_processing([session_id])
-
-
-async def websocket_listener():
-    """Listen for WebSocket updates with reconnection capability"""
-    while True:
-        try:
-            uri = f"ws://localhost:{config.api_port}/ws/updates"
-            async with websockets.connect(uri) as websocket:
-                st.session_state.websocket_connected = True
-                st.session_state.websocket_error = None
-
-                while True:
-                    message = await websocket.recv()
-                    data = json.loads(message)
-
-                    # Update session state based on message type
-                    if data.get("type") == "ingestion_progress":
-                        st.session_state.ingestion_status = data.get("data", {})
-                    elif data.get("type") == "debate_progress":
-                        st.session_state.debate_status = data.get("data", {})
-                    elif data.get("type") == "ingestion_complete":
-                        # Refresh session data
-                        st.session_state.session_data = fetch_sessions()
-                    elif data.get("type") == "debate_complete":
-                        # Refresh session data
-                        st.session_state.session_data = fetch_sessions()
-
-        except websockets.exceptions.ConnectionClosed:
-            st.session_state.websocket_connected = False
-            st.session_state.websocket_error = "WebSocket connection closed by server"
-            # Wait before attempting to reconnect
-            await asyncio.sleep(5)
-            continue
-        except Exception as e:
-            st.session_state.websocket_connected = False
-            st.session_state.websocket_error = f"WebSocket connection error: {str(e)}"
-            # Wait before attempting to reconnect
-            await asyncio.sleep(10)
-            continue
-
 
 def main():
     """Main function"""
@@ -661,16 +650,44 @@ def main():
                 "No completed debate results found. Process some sessions to see debate results here."
             )
 
-    # Start WebSocket listener in a non-blocking way
+    # Initialize WebSocket components
+    if "message_queue" not in st.session_state:
+        st.session_state.message_queue = queue.Queue()
+    if "websocket_logs" not in st.session_state:
+        st.session_state.websocket_logs = []
+    if "websocket_client" not in st.session_state:
+        st.session_state.websocket_client = None
+
+    # Try to start WebSocket connection if needed
     if not st.session_state.get("websocket_connected", False):
         try:
-            # Try to start WebSocket listener
-            asyncio.create_task(websocket_listener())
+            # Create WebSocket client for real-time updates based on working AgentLens approach
+            ws_client = WebSocketClient(config.api_port, st.session_state.message_queue)
+            ws_client.start()
+            st.session_state.websocket_client = ws_client
+            st.session_state.websocket_connected = True
         except Exception as e:
-            # If we can't start the task (e.g., in some Streamlit environments),
-            # we'll just show a connection status
-            if "websocket_error" not in st.session_state:
-                st.session_state.websocket_error = str(e)
+            st.session_state.websocket_connected = False
+            st.session_state.websocket_error = f"WebSocket connection error: {str(e)}"
+
+    # Process WebSocket messages if any
+    while not st.session_state.message_queue.empty():
+        try:
+            message = st.session_state.message_queue.get_nowait()
+
+            # Update session state based on message type
+            if message.get("type") == "ingestion_progress":
+                st.session_state.ingestion_status = message.get("data", {})
+            elif message.get("type") == "debate_progress":
+                st.session_state.debate_status = message.get("data", {})
+            elif message.get("type") == "ingestion_complete":
+                # Refresh session data
+                st.session_state.session_data = fetch_sessions()
+            elif message.get("type") == "debate_complete":
+                # Refresh session data
+                st.session_state.session_data = fetch_sessions()
+        except queue.Empty:
+            break
 
 
 if __name__ == "__main__":
